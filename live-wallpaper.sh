@@ -18,8 +18,16 @@ readonly rows_signature_state="$state_dir/picker-signature"
 readonly transition_lock="$state_dir/transition.lock"
 readonly rows_lock="$state_dir/picker.lock"
 readonly MAX_VIDEO_BYTES=524288000
-readonly MAX_ROWS=500
-readonly MAX_ROW_BYTES=2097152
+readonly MAX_ROWS=200
+readonly MAX_ROW_BYTES=1048576
+readonly MAX_CACHE_BYTES=209715200
+readonly THUMB_WIDTH=960
+readonly PICKER_GEO="960x540"
+readonly PICKER_Q=70
+readonly PROXY_MAX_WIDTH=1920
+readonly PROXY_MAX_FPS=30
+readonly PROXY_MIN_BYTES=52428800
+export PICKER_GEO PICKER_Q
 prepare_picker=0
 
 ensure_secure_dir() {
@@ -90,7 +98,9 @@ validate_wallpaper_path() {
   local allowed2c="$(readlink -f "$allowed2" 2>/dev/null || echo "$allowed2")"
   local allowed3="/usr/share/omarchy/"
   local allowed4="$HOME/.local/share/omarchy/"
-  if [[ $canon != "$allowed1"* && $canon != "$allowed2"* && $canon != "$allowed2c"* && $canon != "$allowed3"* && $canon != "$allowed4"* ]]; then
+  # Generated 1080p proxies live under this file prefix (proxy-<md5>.mp4).
+  local allowed5="${XDG_CACHE_HOME:-$HOME/.cache}/omarchy/live-wallpaper/proxy-"
+  if [[ $canon != "$allowed1"* && $canon != "$allowed2"* && $canon != "$allowed2c"* && $canon != "$allowed3"* && $canon != "$allowed4"* && $canon != "$allowed5"* ]]; then
     return 1
   fi
   # size bound for videos
@@ -153,6 +163,14 @@ play_video() {
   if ! validate_wallpaper_path "$video"; then
     # fallback: allow is_video check failure to still attempt? reject
     return 1
+  fi
+  # Play a lightweight cached proxy for heavy sources; falls back to original.
+  if is_video "$video"; then
+    local proxy
+    proxy=$(proxy_for "$video" 2>/dev/null) || proxy="$video"
+    if [[ -n $proxy ]] && validate_wallpaper_path "$proxy" 2>/dev/null; then
+      video="$proxy"
+    fi
   fi
   # clamp transition
   if ! [[ $transition_ms =~ ^[0-9]+$ ]]; then transition_ms=0; fi
@@ -384,7 +402,7 @@ thumbnail_for() {
   if (( fsize > MAX_VIDEO_BYTES )); then return 1; fi
   if (( fsize == 0 )); then return 1; fi
   signature=$(stat -Lc '%s:%Y' "$media") || return 1
-  hash=$(printf 'ffmpeg-v2:%s:%s' "$media" "$signature" | md5sum)
+  hash=$(printf 'ffmpeg-v3:%s:%s' "$media" "$signature" | md5sum)
   hash="${hash%% *}"
   thumbnail="$cache_dir/$hash.jpg"
   if [[ -L "$thumbnail" ]]; then rm -f "$thumbnail" 2>/dev/null || true; fi
@@ -393,12 +411,12 @@ thumbnail_for() {
     tmp=$(mktemp -p "$cache_dir" ".${hash}.XXXXXX.jpg") || return 1
     chmod 0600 "$tmp" 2>/dev/null || true
     if ! timeout 12 ffmpeg -nostdin -hide_banner -loglevel error -threads 1 -i "$media" -an \
-      -frames:v 1 -vf "scale=1536:-2:force_original_aspect_ratio=decrease" -q:v 3 -y "$tmp" 2>/dev/null; then
+      -frames:v 1 -vf "scale=${THUMB_WIDTH}:-2:force_original_aspect_ratio=decrease" -q:v 4 -y "$tmp" 2>/dev/null; then
       rm -f "$tmp"
       tmp=$(mktemp -p "$cache_dir" ".${hash}.XXXXXX.jpg") || return 1
       chmod 0600 "$tmp" 2>/dev/null || true
       if ! timeout 12 ffmpeg -nostdin -hide_banner -loglevel error -ss 1 -threads 1 -i "$media" -an \
-        -frames:v 1 -vf "scale=1536:-2:force_original_aspect_ratio=decrease" -q:v 3 -y "$tmp" 2>/dev/null; then
+        -frames:v 1 -vf "scale=${THUMB_WIDTH}:-2:force_original_aspect_ratio=decrease" -q:v 4 -y "$tmp" 2>/dev/null; then
         rm -f "$tmp"
         return 1
       fi
@@ -428,7 +446,7 @@ picker_thumbnail_for() {
   if (( fsize > MAX_VIDEO_BYTES )); then return 1; fi
   if (( fsize == 0 )); then return 1; fi
   signature=$(stat -Lc '%s:%Y' "$media") || return 1
-  hash=$(printf 'picker-v3:%s:%s' "$media" "$signature" | md5sum)
+  hash=$(printf 'picker-v4:%s:%s' "$media" "$signature" | md5sum)
   hash="${hash%% *}"
   thumbnail="$cache_dir/$hash.jpg"
   if [[ -L "$thumbnail" ]]; then rm -f "$thumbnail" 2>/dev/null || true; fi
@@ -436,7 +454,7 @@ picker_thumbnail_for() {
     ensure_secure_dir "$cache_dir" || return 1
     tmp=$(mktemp -p "$cache_dir" ".${hash}.XXXXXX.jpg") || return 1
     chmod 0600 "$tmp" 2>/dev/null || true
-    if ! timeout 12 bash -c 'VIPS_CONCURRENCY=1 vipsthumbnail "$1" --size 1536x864 --smartcrop=centre --path "$2[Q=82,strip]" >/dev/null 2>&1' _ "$media" "$tmp"; then
+    if ! timeout 12 bash -c 'VIPS_CONCURRENCY=1 vipsthumbnail "$1" --size "$PICKER_GEO" --smartcrop=centre --path "$2[Q=$PICKER_Q,strip]" >/dev/null 2>&1' _ "$media" "$tmp"; then
       rm -f "$tmp"
       return 1
     fi
@@ -463,6 +481,83 @@ stock_thumbnail_for() {
   [[ -f $stock_thumbnail_dir/$hash.jpg ]] || return 1
   if [[ -L "$stock_thumbnail_dir/$hash.jpg" ]]; then return 1; fi
   printf '%s' "$stock_thumbnail_dir/$hash.jpg"
+}
+
+# Lightweight 1080p proxy: heavy sources (>1080p, >30fps, or >50MB) are
+# transcoded once into cache and the proxy is played instead of the original.
+# Returns the path to play (original when cheap, or on any failure).
+proxy_for() {
+  local src="$1" signature hash proxy tmp
+  [[ -f $src ]] || { printf '%s' "$src"; return 1; }
+  local fsize
+  fsize=$(stat -Lc '%s' "$src" 2>/dev/null || echo 0)
+  if (( fsize == 0 )) || (( fsize > MAX_VIDEO_BYTES )); then printf '%s' "$src"; return 1; fi
+  # Cheap files play directly without probing further than needed.
+  if (( fsize <= PROXY_MIN_BYTES )); then
+    local dims fps
+    dims=$(timeout 8 ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$src" 2>/dev/null | head -n 1)
+    fps=$(timeout 8 ffprobe -v error -select_streams v:0 -show_entries stream=avg_frame_rate -of csv=p=0 "$src" 2>/dev/null | head -n 1)
+    local w=${dims%x*} h=${dims#*x} num=${fps%/*} den=${fps#*/}
+    if [[ $w =~ ^[0-9]+$ && $h =~ ^[0-9]+$ ]] && (( w <= PROXY_MAX_WIDTH )) && (( h <= PROXY_MAX_WIDTH )); then
+      if [[ ! $num =~ ^[0-9]+$ || ! $den =~ ^[0-9]+$ || $den == 0 ]] || (( num <= PROXY_MAX_FPS * den )); then
+        printf '%s' "$src"
+        return 0
+      fi
+    elif [[ -z $dims ]]; then
+      printf '%s' "$src"
+      return 0
+    fi
+  fi
+  signature=$(stat -Lc '%s:%Y' "$src") || { printf '%s' "$src"; return 1; }
+  hash=$(printf 'proxy-v1:%s:%s' "$src" "$signature" | md5sum)
+  hash="${hash%% *}"
+  proxy="$cache_dir/proxy-${hash}.mp4"
+  if [[ -L $proxy ]]; then rm -f "$proxy" 2>/dev/null || true; fi
+  if [[ ! -f $proxy ]]; then
+    ensure_secure_dir "$cache_dir" || { printf '%s' "$src"; return 1; }
+    tmp=$(mktemp -p "$cache_dir" ".proxy-${hash}.XXXXXX.mp4") || { printf '%s' "$src"; return 1; }
+    chmod 0600 "$tmp" 2>/dev/null || true
+    if ! timeout 300 nice -n 10 ffmpeg -nostdin -hide_banner -loglevel error -i "$src" -an \
+      -vf "scale=${PROXY_MAX_WIDTH}:-2:force_original_aspect_ratio=decrease" \
+      -c:v libx264 -preset veryfast -crf 23 -movflags +faststart -y "$tmp" 2>/dev/null; then
+      rm -f "$tmp"
+      # Fallback encoder before giving up and playing the original.
+      tmp=$(mktemp -p "$cache_dir" ".proxy-${hash}.XXXXXX.mp4") || { printf '%s' "$src"; return 1; }
+      if ! timeout 300 nice -n 10 ffmpeg -nostdin -hide_banner -loglevel error -i "$src" -an \
+        -vf "scale=${PROXY_MAX_WIDTH}:-2:force_original_aspect_ratio=decrease" \
+        -c:v mpeg4 -q:v 3 -y "$tmp" 2>/dev/null; then
+        rm -f "$tmp"
+        printf '%s' "$src"
+        return 1
+      fi
+    fi
+    if [[ -L $tmp || ! -f $tmp ]]; then rm -f "$tmp"; printf '%s' "$src"; return 1; fi
+    local outsize
+    outsize=$(stat -Lc '%s' "$tmp" 2>/dev/null || echo 0)
+    if (( outsize == 0 || outsize > MAX_VIDEO_BYTES )); then rm -f "$tmp"; printf '%s' "$src"; return 1; fi
+    chmod 0644 "$tmp" 2>/dev/null || true
+    mv -f "$tmp" "$proxy"
+    chmod 0644 "$proxy" 2>/dev/null || true
+    evict_cache || true
+  fi
+  printf '%s' "$proxy"
+}
+
+# LRU eviction: drop oldest cache files until back under budget.
+evict_cache() {
+  local total freed=0 sz
+  total=$(du -sb "$cache_dir" 2>/dev/null | cut -f1) || return 0
+  [[ $total =~ ^[0-9]+$ ]] || return 0
+  (( total <= MAX_CACHE_BYTES )) && return 0
+  local need=$(( total - MAX_CACHE_BYTES )) line f
+  while IFS= read -r line; do
+    f=${line#* }
+    [[ -f $f && ! -L $f ]] || continue
+    sz=$(stat -Lc '%s' "$f" 2>/dev/null || echo 0)
+    rm -f "$f" 2>/dev/null || true
+    (( freed += sz ))
+    (( freed >= need )) && break
+  done < <(find "$cache_dir" -maxdepth 1 -type f -printf '%T@ %p\n' 2>/dev/null | sort -n)
 }
 
 prewarm_picker_media() {
@@ -568,8 +663,8 @@ EOF_EXTS
 
 media_signature=$(
   {
-    printf 'picker-v6\0'
-    find -L "$theme_dir" "$user_dir" -maxdepth 2 -type f \( "${media_args[@]}" \) \
+    printf 'picker-v7\0'
+    find -H "$theme_dir" "$user_dir" -maxdepth 2 -type f \( "${media_args[@]}" \) \
       -printf '%p:%s:%T@\0' 2>/dev/null \
       | sort -z
   } \
@@ -598,11 +693,11 @@ else
       cp "$rows_cache" "$rows_file"
     else
       workers=$(nproc)
-      (( workers > 6 )) && workers=6
-      export cache_dir stock_thumbnail_dir MAX_VIDEO_BYTES MAX_ROW_BYTES
+      (( workers > 3 )) && workers=3
+      export cache_dir stock_thumbnail_dir MAX_VIDEO_BYTES MAX_ROW_BYTES THUMB_WIDTH PICKER_GEO PICKER_Q
       export -f is_video thumbnail_for picker_thumbnail_for stock_thumbnail_for prewarm_picker_media sanitize_theme_name validate_wallpaper_path ensure_secure_dir
-      if find -L "$theme_dir" "$user_dir" -maxdepth 2 -type f \( "${media_args[@]}" \) -print0 2>/dev/null \
-        | timeout 30 xargs -0 -r -n 1 -P "$workers" bash -c 'prewarm_picker_media "$1"' _ 2>/dev/null \
+      if find -H "$theme_dir" "$user_dir" -maxdepth 2 -type f \( "${media_args[@]}" \) -print0 2>/dev/null \
+        | timeout 30 xargs -0 -r -n 1 -P "$workers" nice -n 10 bash -c 'prewarm_picker_media "$1"' _ 2>/dev/null \
         | head -n $MAX_ROWS | sort >"$rows_file"; then
         # bound rows_file size
         if [[ -L "$rows_cache" ]]; then rm -f "$rows_cache"; fi
@@ -652,12 +747,13 @@ fi
 
 rows_b64=$(base64 -w 0 <"$rows_file")
 # bound b64 size (~ 1.4x)
-if (( ${#rows_b64} > 3000000 )); then
+if (( ${#rows_b64} > 1500000 )); then
   if (( prepare_picker )); then exit 0; fi
   omarchy-notification-send "Too many wallpapers for picker" -t 2000
   exit 0
 fi
 if (( prepare_picker )); then
+  evict_cache || true
   if ! timeout 10 omarchy-shell image-selector preload "$rows_b64" "$selected" false false >/dev/null 2>&1; then true; fi
   exit 0
 fi

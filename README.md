@@ -23,8 +23,9 @@ part of the desktop to open the picker.
 
 - Lists images and videos together from the active theme's wallpaper folders
 - Supports MP4, MKV, WebM, MOV, and M4V
-- Starts cached videos in about 100 ms using persistent Qt multimedia surfaces
-- Keeps one warm, muted, looping player per connected monitor
+- Starts cached videos in about 100 ms using one shared Qt multimedia decoder
+- Keeps a single warm, muted, looping player for all connected monitors
+- Transcodes heavier sources once into cached 1080p proxies for smooth playback
 - Reveals video only after the first valid frame, preventing black flashes
 - Generates picker previews with Omarchy's existing `ffmpeg` installation
 - Keeps a static poster as the lock-screen and transition fallback
