@@ -17,7 +17,7 @@ and adds video support without starting another Quickshell process.
 
 Playback starts automatically with no shell restart. To stop the video, open
 the picker again and select a normal image. You can also double-click an empty
-part of the desktop to open the picker.
+part of the desktop to open the picker, or click the bar icon (if enabled).
 
 ## Features
 
@@ -26,6 +26,7 @@ part of the desktop to open the picker.
 - Starts cached videos in about 100 ms using one shared Qt multimedia decoder
 - Keeps a single warm, muted, looping player for all connected monitors
 - Transcodes heavier sources once into cached 1080p proxies for smooth playback
+- Shows a bar icon that opens the picker and reflects live/static state in its tooltip
 - Reveals video only after the first valid frame, preventing black flashes
 - Generates picker previews with Omarchy's existing `ffmpeg` installation
 - Keeps a static poster as the lock-screen and transition fallback
