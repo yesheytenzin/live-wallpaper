@@ -18,10 +18,6 @@ Item {
   property int playGeneration: 0
   property int revealGeneration: 0
   property bool revealVideo: true
-  // Shared-decoder state: one MediaPlayer feeds every screen (1x decode for N monitors).
-  property bool sharedFrameDecoded: false
-  property int sharedGeneration: -1
-  property int sharedAccepted: -1
   readonly property int maxVideoPathLen: 4096
   readonly property int maxTransitionMs: 4000
   readonly property string cacheHome: Quickshell.env("XDG_CACHE_HOME") || home + "/.cache"
@@ -83,7 +79,6 @@ Item {
   function play(path, transitionMs) {
     revealTimer.stop()
     readyScreens = ({})
-    sharedFrameDecoded = false
     var raw = String(path || "").trim()
     // bound length early
     if (raw.length > maxVideoPathLen) raw = raw.substring(0, maxVideoPathLen)
@@ -95,7 +90,6 @@ Item {
       playGeneration += 1
       revealVideo = false
       console.warn("live-wallpaper: rejected invalid video path", raw)
-      syncSharedPlayer()
       return
     }
     revealVideo = ms <= 0
@@ -106,7 +100,6 @@ Item {
       revealTimer.interval = ms
       revealTimer.restart()
     }
-    syncSharedPlayer()
   }
 
   function stop() {
@@ -114,9 +107,7 @@ Item {
     revealVideo = false
     videoPath = ""
     readyScreens = ({})
-    sharedFrameDecoded = false
     playGeneration += 1
-    syncSharedPlayer()
   }
 
   function markFrameReady(screenName) {
@@ -125,30 +116,6 @@ Item {
     for (var key in readyScreens) next[key] = readyScreens[key]
     next[screenName] = true
     readyScreens = next
-  }
-
-  // Single shared decoder: one MediaPlayer drives the hidden master output
-  // and every screen renders the same VideoSink (N monitors = 1x decode).
-  // No AudioOutput is attached, so playback stays muted by construction.
-  function syncSharedPlayer() {
-    var generation = playGeneration
-    sharedGeneration = generation
-    sharedAccepted = -1
-    sharedPlayer.stop()
-    sharedPlayer.source = ""
-    if (videoPath === "")
-      return
-    // validated in play, double-check before use
-    if (!isValidVideoPath(videoPath)) {
-      console.warn("live-wallpaper: blocked invalid source in syncSharedPlayer")
-      return
-    }
-    sharedPlayer.source = fileUrl(videoPath)
-    sharedPlayer.play()
-    Qt.callLater(function() {
-      if (root.sharedGeneration === generation && root.playGeneration === generation)
-        root.sharedAccepted = generation
-    })
   }
 
   // Watchdogs: abort hung processes after 15s
@@ -235,48 +202,6 @@ Item {
     }
   }
 
-  // One decoder for all screens: hidden master output feeds every PanelWindow
-  // through its shared VideoSink. Slaves only scale/crop, never decode.
-  MediaPlayer {
-    id: sharedPlayer
-    videoOutput: masterOutput
-    loops: MediaPlayer.Infinite
-    onErrorOccurred: function(error, errorString) {
-      console.warn("live-wallpaper: MediaPlayer error", error, errorString, "source", sharedPlayer.source)
-      // fail closed: clear source to avoid retry loop, keep static fallback
-      if (root.sharedGeneration === root.playGeneration) {
-        sharedPlayer.source = ""
-        root.sharedFrameDecoded = false
-      }
-    }
-  }
-
-  VideoOutput {
-    id: masterOutput
-    width: 2
-    height: 2
-    visible: false
-  }
-
-  Connections {
-    target: masterOutput.videoSink
-    function onVideoFrameChanged() {
-      if (root.videoPath !== "" && !root.sharedFrameDecoded
-          && root.sharedAccepted === root.playGeneration
-          && root.sharedGeneration === root.playGeneration) {
-        root.sharedFrameDecoded = true
-        if (!root.revealVideo) sharedPlayer.pause()
-        for (var i = 0; i < Quickshell.screens.length; ++i)
-          root.markFrameReady(Quickshell.screens[i].name)
-      }
-    }
-  }
-
-  onRevealVideoChanged: {
-    if (revealVideo && videoPath !== "" && sharedFrameDecoded)
-      sharedPlayer.play()
-  }
-
   // Idle-friendly drift check: only runs while a video is active, every 15 s.
   // Catches external wallpaper changes (theme switch, `omarchy theme bg set`)
   // without waking the CPU and forking bash every second while idle.
@@ -321,6 +246,32 @@ Item {
     PanelWindow {
       id: panel
       required property var modelData
+      property bool frameDecoded: false
+      property int playerGeneration: -1
+      property int acceptedGeneration: -1
+
+      function syncPlayer() {
+        var generation = root.playGeneration
+        playerGeneration = generation
+        acceptedGeneration = -1
+        frameDecoded = false
+        player.stop()
+        player.source = ""
+        if (root.videoPath === "") {
+          return
+        }
+        // validated in root.play, double-check before use
+        if (!root.isValidVideoPath(root.videoPath)) {
+          console.warn("live-wallpaper: blocked invalid source in syncPlayer")
+          return
+        }
+        player.source = root.fileUrl(root.videoPath)
+        player.play()
+        Qt.callLater(function() {
+          if (panel.playerGeneration === generation && root.playGeneration === generation)
+            panel.acceptedGeneration = generation
+        })
+      }
 
       screen: modelData
       color: "transparent"
@@ -331,17 +282,52 @@ Item {
       WlrLayershell.layer: WlrLayer.Background
       WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
 
-      // Render-only slave: shows the shared decoder's frames, never decodes.
-      // Opacity fade avoids a hard pop when the first frame is revealed.
+      MediaPlayer {
+        id: player
+        videoOutput: videoOutput
+        loops: MediaPlayer.Infinite
+        onErrorOccurred: function(error, errorString) {
+          console.warn("live-wallpaper: MediaPlayer error", error, errorString, "source", player.source)
+          // fail closed: clear source to avoid retry loop, keep static fallback
+          if (panel.playerGeneration === root.playGeneration) {
+            panel.frameDecoded = false
+            // do not auto-retry invalid media
+          }
+        }
+      }
+
       VideoOutput {
         id: videoOutput
         anchors.fill: parent
         fillMode: VideoOutput.PreserveAspectCrop
-        videoSink: masterOutput.videoSink
-        visible: root.videoPath !== "" && root.sharedFrameDecoded && root.revealVideo
+        visible: root.videoPath !== "" && panel.frameDecoded && root.revealVideo
         opacity: visible ? 1 : 0
         Behavior on opacity { NumberAnimation { duration: 250 } }
       }
+
+      Connections {
+        target: root
+        function onPlayGenerationChanged() { panel.syncPlayer() }
+        function onRevealVideoChanged() {
+          if (root.revealVideo && panel.frameDecoded && panel.playerGeneration === root.playGeneration)
+            player.play()
+        }
+      }
+
+      Connections {
+        target: videoOutput.videoSink
+        function onVideoFrameChanged() {
+          if (root.videoPath !== "" && !panel.frameDecoded
+              && panel.acceptedGeneration === root.playGeneration
+              && panel.playerGeneration === root.playGeneration) {
+            panel.frameDecoded = true
+            if (!root.revealVideo) player.pause()
+            root.markFrameReady(panel.modelData.name)
+          }
+        }
+      }
+
+      Component.onCompleted: syncPlayer()
 
       MouseArea {
         anchors.fill: parent
