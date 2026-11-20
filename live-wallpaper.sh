@@ -532,21 +532,27 @@ build_proxy() {
   evict_cache || true
 }
 
-# LRU eviction: drop oldest cache files until back under budget.
 evict_cache() {
-  local total freed=0 sz
+  local total need freed=0 sz line f k keep=()
+  find "$cache_dir" -maxdepth 1 -type f -name '.*' -mmin +10 -delete 2>/dev/null
   total=$(du -sb "$cache_dir" 2>/dev/null | cut -f1) || return 0
   [[ $total =~ ^[0-9]+$ ]] || return 0
   (( total <= MAX_CACHE_BYTES )) && return 0
-  local need=$(( total - MAX_CACHE_BYTES )) line f
-  while IFS= read -r line; do
+  need=$(( total - MAX_CACHE_BYTES ))
+  keep+=("$(readlink -f "$HOME/.local/state/omarchy/current/background" 2>/dev/null)")
+  if [[ -s $poster_state && ! -L $poster_state ]]; then keep+=("$(<"$poster_state")"); fi
+  if [[ -s $video_state && ! -L $video_state ]]; then keep+=("$(proxy_file_for "$(<"$video_state")")"); fi
+  while IFS= read -r -d '' line; do
     f=${line#* }
     [[ -f $f && ! -L $f ]] || continue
+    for k in "${keep[@]}"; do
+      [[ -n $k && $f == "$k" ]] && continue 2
+    done
     sz=$(stat -Lc '%s' "$f" 2>/dev/null || echo 0)
     rm -f "$f" 2>/dev/null || true
     (( freed += sz ))
     (( freed >= need )) && break
-  done < <(find "$cache_dir" -maxdepth 1 -type f -printf '%T@ %p\n' 2>/dev/null | sort -n)
+  done < <(find "$cache_dir" -maxdepth 1 -type f ! -name '.*' -printf '%T@ %p\0' 2>/dev/null | sort -zn)
 }
 
 prewarm_picker_media() {
