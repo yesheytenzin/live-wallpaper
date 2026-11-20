@@ -760,11 +760,8 @@ if (( prepare_picker )); then
   exit 0
 fi
 
-if ! timeout 30 bash -c 'omarchy-shell image-selector open "" "$1" "$2" "$3" "$4" false false >/dev/null 2>&1 | grep -qx ok' _ "$rows_b64" "$selected" "$selection_file" "$done_file"; then
-  # fallback direct check
-  if [[ $(timeout 30 omarchy-shell image-selector open "" "$rows_b64" "$selected" "$selection_file" "$done_file" false false 2>/dev/null) != ok ]]; then
-    exit 1
-  fi
+if [[ $(timeout 30 omarchy-shell image-selector open "" "$rows_b64" "$selected" "$selection_file" "$done_file" false false 2>/dev/null) != ok ]]; then
+  exit 1
 fi
 
 # bounded wait for done_file (max 5 minutes)
