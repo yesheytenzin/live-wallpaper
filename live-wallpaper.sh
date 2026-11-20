@@ -163,12 +163,13 @@ play_video() {
   if ! validate_wallpaper_path "$video"; then
     return 1
   fi
-  # Play a lightweight cached proxy for heavy sources; falls back to original.
-  if is_video "$video"; then
+  if is_video "$video" && needs_proxy "$video"; then
     local proxy
-    proxy=$(proxy_for "$video" 2>/dev/null) || proxy="$video"
-    if [[ -n $proxy ]] && validate_wallpaper_path "$proxy" 2>/dev/null; then
+    proxy=$(proxy_file_for "$video") || proxy=""
+    if [[ -n $proxy && -f $proxy && ! -L $proxy ]] && validate_wallpaper_path "$proxy"; then
       video="$proxy"
+    else
+      setsid -f "$0" --build-proxy "$video" </dev/null >/dev/null 2>&1
     fi
   fi
   # clamp transition
@@ -482,64 +483,53 @@ stock_thumbnail_for() {
   printf '%s' "$stock_thumbnail_dir/$hash.jpg"
 }
 
-# Lightweight 1080p proxy: heavy sources (>1080p, >30fps, or >50MB) are
-# transcoded once into cache and the proxy is played instead of the original.
-# Returns the path to play (original when cheap, or on any failure).
-proxy_for() {
-  local src="$1" signature hash proxy tmp
-  [[ -f $src ]] || { printf '%s' "$src"; return 1; }
-  local fsize
-  fsize=$(stat -Lc '%s' "$src" 2>/dev/null || echo 0)
-  if (( fsize == 0 )) || (( fsize > MAX_VIDEO_BYTES )); then printf '%s' "$src"; return 1; fi
-  # Cheap files play directly without probing further than needed.
-  if (( fsize <= PROXY_MIN_BYTES )); then
-    local dims fps
-    dims=$(timeout 8 ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$src" 2>/dev/null | head -n 1)
-    fps=$(timeout 8 ffprobe -v error -select_streams v:0 -show_entries stream=avg_frame_rate -of csv=p=0 "$src" 2>/dev/null | head -n 1)
-    local w=${dims%x*} h=${dims#*x} num=${fps%/*} den=${fps#*/}
-    if [[ $w =~ ^[0-9]+$ && $h =~ ^[0-9]+$ ]] && (( w <= PROXY_MAX_WIDTH )) && (( h <= PROXY_MAX_WIDTH )); then
-      if [[ ! $num =~ ^[0-9]+$ || ! $den =~ ^[0-9]+$ || $den == 0 ]] || (( num <= PROXY_MAX_FPS * den )); then
-        printf '%s' "$src"
-        return 0
-      fi
-    elif [[ -z $dims ]]; then
-      printf '%s' "$src"
-      return 0
-    fi
-  fi
-  signature=$(stat -Lc '%s:%Y' "$src") || { printf '%s' "$src"; return 1; }
+proxy_file_for() {
+  local src="$1" signature hash
+  signature=$(stat -Lc '%s:%Y' "$src" 2>/dev/null) || return 1
   hash=$(printf 'proxy-v1:%s:%s' "$src" "$signature" | md5sum)
-  hash="${hash%% *}"
-  proxy="$cache_dir/proxy-${hash}.mp4"
-  if [[ -L $proxy ]]; then rm -f "$proxy" 2>/dev/null || true; fi
-  if [[ ! -f $proxy ]]; then
-    ensure_secure_dir "$cache_dir" || { printf '%s' "$src"; return 1; }
-    tmp=$(mktemp -p "$cache_dir" ".proxy-${hash}.XXXXXX.mp4") || { printf '%s' "$src"; return 1; }
-    chmod 0600 "$tmp" 2>/dev/null || true
-    if ! timeout 300 nice -n 10 ffmpeg -nostdin -hide_banner -loglevel error -i "$src" -an \
-      -vf "scale=${PROXY_MAX_WIDTH}:-2:force_original_aspect_ratio=decrease" \
-      -c:v libx264 -preset veryfast -crf 23 -movflags +faststart -y "$tmp" 2>/dev/null; then
-      rm -f "$tmp"
-      # Fallback encoder before giving up and playing the original.
-      tmp=$(mktemp -p "$cache_dir" ".proxy-${hash}.XXXXXX.mp4") || { printf '%s' "$src"; return 1; }
-      if ! timeout 300 nice -n 10 ffmpeg -nostdin -hide_banner -loglevel error -i "$src" -an \
-        -vf "scale=${PROXY_MAX_WIDTH}:-2:force_original_aspect_ratio=decrease" \
-        -c:v mpeg4 -q:v 3 -y "$tmp" 2>/dev/null; then
-        rm -f "$tmp"
-        printf '%s' "$src"
-        return 1
-      fi
-    fi
-    if [[ -L $tmp || ! -f $tmp ]]; then rm -f "$tmp"; printf '%s' "$src"; return 1; fi
-    local outsize
-    outsize=$(stat -Lc '%s' "$tmp" 2>/dev/null || echo 0)
-    if (( outsize == 0 || outsize > MAX_VIDEO_BYTES )); then rm -f "$tmp"; printf '%s' "$src"; return 1; fi
-    chmod 0644 "$tmp" 2>/dev/null || true
-    mv -f "$tmp" "$proxy"
-    chmod 0644 "$proxy" 2>/dev/null || true
-    evict_cache || true
+  printf '%s' "$cache_dir/proxy-${hash%% *}.mp4"
+}
+
+needs_proxy() {
+  local src="$1" fsize dims fps w h num den
+  fsize=$(stat -Lc '%s' "$src" 2>/dev/null || echo 0)
+  (( fsize > 0 && fsize <= MAX_VIDEO_BYTES )) || return 1
+  (( fsize > PROXY_MIN_BYTES )) && return 0
+  dims=$(timeout 8 ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0:s=x "$src" 2>/dev/null | head -n 1)
+  [[ -n $dims ]] || return 1
+  w=${dims%x*} h=${dims#*x}
+  if [[ ! $w =~ ^[0-9]+$ || ! $h =~ ^[0-9]+$ ]] || (( w > PROXY_MAX_WIDTH || h > PROXY_MAX_WIDTH )); then
+    return 0
   fi
-  printf '%s' "$proxy"
+  fps=$(timeout 8 ffprobe -v error -select_streams v:0 -show_entries stream=avg_frame_rate -of csv=p=0 "$src" 2>/dev/null | head -n 1)
+  num=${fps%/*} den=${fps#*/}
+  [[ $num =~ ^[0-9]+$ && $den =~ ^[0-9]+$ && $den != 0 ]] || return 1
+  (( num > PROXY_MAX_FPS * den ))
+}
+
+build_proxy() {
+  local src="$1" proxy tmp outsize
+  proxy=$(proxy_file_for "$src") || return 1
+  if [[ -L $proxy ]]; then rm -f "$proxy"; fi
+  [[ -f $proxy ]] && return 0
+  ensure_secure_dir "$cache_dir" || return 1
+  tmp=$(mktemp -p "$cache_dir" ".proxy-XXXXXX.mp4") || return 1
+  chmod 0600 "$tmp" 2>/dev/null || true
+  if ! timeout 300 nice -n 10 ffmpeg -nostdin -hide_banner -loglevel error -i "$src" -an \
+    -vf "scale=${PROXY_MAX_WIDTH}:-2:force_original_aspect_ratio=decrease" \
+    -c:v libx264 -preset veryfast -crf 23 -movflags +faststart -y "$tmp" 2>/dev/null \
+    && ! timeout 300 nice -n 10 ffmpeg -nostdin -hide_banner -loglevel error -i "$src" -an \
+    -vf "scale=${PROXY_MAX_WIDTH}:-2:force_original_aspect_ratio=decrease" \
+    -c:v mpeg4 -q:v 3 -y "$tmp" 2>/dev/null; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if [[ -L $tmp || ! -f $tmp ]]; then rm -f "$tmp"; return 1; fi
+  outsize=$(stat -Lc '%s' "$tmp" 2>/dev/null || echo 0)
+  if (( outsize == 0 || outsize > MAX_VIDEO_BYTES )); then rm -f "$tmp"; return 1; fi
+  chmod 0644 "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$proxy"
+  evict_cache || true
 }
 
 # LRU eviction: drop oldest cache files until back under budget.
@@ -607,6 +597,19 @@ case "${1:-}" in
     ;;
   --prepare-picker)
     prepare_picker=1
+    ;;
+  --build-proxy)
+    src="${2:-}"
+    validate_wallpaper_path "$src" && is_video "$src" || exit 1
+    proxy_lock="$state_dir/proxy.lock"
+    if [[ -L $proxy_lock ]]; then rm -f "$proxy_lock"; fi
+    exec 7>"$proxy_lock"
+    flock -n 7 || exit 0
+    build_proxy "$src" || exit 1
+    proxy=$(proxy_file_for "$src") || exit 1
+    [[ -f $proxy && ! -L $video_state && -s $video_state && $(<"$video_state") == "$src" ]] || exit 0
+    play_video "$src" 0
+    exit $?
     ;;
 esac
 
