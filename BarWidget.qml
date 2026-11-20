@@ -61,15 +61,6 @@ BarWidget {
     // The script itself caps a picker session at ~5 minutes; this only guards hangs.
     Timer { id: pickerWatchdog; interval: 330000; repeat: false; onTriggered: if (pickerProc.running) pickerProc.running = false }
 
-    Timer {
-        id: pollTimer
-        interval: 15000
-        repeat: true
-        running: true
-        triggeredOnStart: true
-        onTriggered: root.refreshStatus()
-    }
-
     BarIconButton {
         id: button
         anchors.fill: parent
@@ -79,6 +70,7 @@ BarWidget {
         tooltipText: root.stateName !== ""
             ? ("Live Wallpaper • " + (root.isLive ? "▶ " : "") + root.stateName + " • click to change")
             : "Live Wallpaper • click to change"
+        onTooltipHoveredChanged: if (tooltipHovered) root.refreshStatus()
         onPressed: function(btn){
             if (btn === Qt.LeftButton) root.openPicker()
         }
