@@ -786,14 +786,8 @@ if (( ${#wallpaper} > 4096 )) || [[ $wallpaper == *$'\n'* ]] || [[ $wallpaper ==
 wallpaper=$(printf '%s' "$wallpaper" | tr -d '\r' | head -c 4096)
 wallpaper=$(printf '%s' "$wallpaper" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
 [[ -n $wallpaper ]] || exit 0
-# containment check: must be under allowed roots or be selected from rows_file
-# verify it was in rows_file or exists as file under allowed dirs
-if ! grep -Fxq "$wallpaper" <(cut -f1 "$rows_file" 2>/dev/null) 2>/dev/null; then
-  # also allow fallback if rows_file empty? validate path containment
-  if ! validate_wallpaper_path "$wallpaper" 2>/dev/null; then
-    # allow regular image fallback path even if not in rows (e.g., after theme change)
-    if [[ ! -f $wallpaper ]]; then exit 1; fi
-  fi
+if ! grep -Fxq -- "$wallpaper" <(cut -f1 "$rows_file" 2>/dev/null) && ! validate_wallpaper_path "$wallpaper"; then
+  exit 1
 fi
 
 if is_video "$wallpaper"; then
