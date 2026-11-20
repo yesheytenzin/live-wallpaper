@@ -23,10 +23,11 @@ part of the desktop to open the picker, or click the bar icon (if enabled).
 
 - Lists images and videos together from the active theme's wallpaper folders
 - Supports MP4, MKV, WebM, MOV, and M4V
-- Starts cached videos in about 100 ms using one shared Qt multimedia decoder
-- Keeps a single warm, muted, looping player for all connected monitors
-- Transcodes heavier sources once into cached 1080p proxies for smooth playback
-- Shows a bar icon that opens the picker and reflects live/static state in its tooltip
+- Starts cached videos in about 100 ms with Qt Multimedia
+- Runs one muted, looping player per connected monitor
+- Transcodes heavier sources once, in the background, into cached 1080p proxies;
+  the original plays until its proxy is ready
+- Shows a bar icon that opens the picker and shows live/static state in its tooltip
 - Reveals video only after the first valid frame, preventing black flashes
 - Generates picker previews with Omarchy's existing `ffmpeg` installation
 - Keeps a static poster as the lock-screen and transition fallback
@@ -58,9 +59,10 @@ CLI, and the shell's stable `image-selector` IPC target. Those are present and
 unchanged from Omarchy v4.0.6 onward through the latest dev build, so no
 channel-specific setup is required.
 
-The plugin's QML depends only on core Quickshell and Qt Multimedia, not on any
-shell-internal QML module, so the shell's third-party plugin capability
-restrictions do not affect it.
+The service (`Service.qml`) depends only on core Quickshell and Qt Multimedia,
+not on any shell-internal QML module, so the shell's third-party plugin
+capability restrictions do not affect it. The optional bar widget
+(`BarWidget.qml`) uses the shell's own `qs.Commons` and `qs.Ui` bar components.
 
 ## Install
 
@@ -122,11 +124,13 @@ bash -n "$PLUGIN_DIR/live-wallpaper.sh"
 
 The repository root is the plugin folder:
 
-- `manifest.json` declares the standalone service entry point
-- `Service.qml` owns persistent players, IPC, desktop input, and resume
+- `manifest.json` declares the service and bar widget entry points
+- `Service.qml` owns per-screen players, IPC, desktop input, and resume
+- `BarWidget.qml` opens the picker and shows the current wallpaper in its tooltip
 - `live-wallpaper.sh` owns media discovery, `ffmpeg` previews, state, and cleanup
 
 Runtime state is stored under `~/.local/state/omarchy/live-wallpaper/`; generated
+previews and proxies are cached under `~/.cache/omarchy/live-wallpaper/`.
 
 ## License
 
