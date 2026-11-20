@@ -43,7 +43,7 @@ Item {
     if (s.length === 0 || s.length > maxVideoPathLen) return false
     if (s.indexOf("\n") !== -1 || s.indexOf("\t") !== -1 || s.indexOf("\0") !== -1) return false
     if (s.charAt(0) !== "/") return false
-    if (s.indexOf("..") !== -1) return false
+    if (s.split("/").indexOf("..") !== -1) return false
     if (!(s.indexOf(allowedConfigPrefix) === 0 || s.indexOf(allowedStatePrefix) === 0
           || s.indexOf(allowedSystemPrefix) === 0 || s.indexOf(allowedLocalSharePrefix) === 0
           || s.indexOf(allowedCachePrefix) === 0)) {
