@@ -19,7 +19,7 @@ BarWidget {
     readonly property string stateHome: Quickshell.env("XDG_STATE_HOME") || home + "/.local/state"
     readonly property string script: home + "/.config/omarchy/plugins/" + pluginId + "/live-wallpaper.sh"
     readonly property string videoState: stateHome + "/omarchy/live-wallpaper/video"
-    readonly property string currentBackground: stateHome + "/omarchy/current/background"
+    readonly property string currentBackground: home + "/.local/state/omarchy/current/background"
 
     property bool isLive: false
     property string stateName: ""
