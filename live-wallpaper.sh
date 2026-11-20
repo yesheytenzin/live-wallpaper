@@ -95,7 +95,8 @@ validate_wallpaper_path() {
   [[ -f $canon ]] || return 1
   local allowed1="$HOME/.config/omarchy/backgrounds/"
   local allowed2="$HOME/.local/state/omarchy/current/theme/backgrounds/"
-  local allowed2c="$(readlink -f "$allowed2" 2>/dev/null || echo "$allowed2")"
+  local allowed2c
+  allowed2c=$(readlink -f "$allowed2" 2>/dev/null || echo "$allowed2")
   local allowed3="/usr/share/omarchy/"
   local allowed4="$HOME/.local/share/omarchy/"
   # Generated 1080p proxies live under this file prefix (proxy-<md5>.mp4).
@@ -159,9 +160,7 @@ stop_legacy_mpvpaper() {
 
 play_video() {
   local video="$1" transition_ms="${2:-0}"
-  # validate before IPC
   if ! validate_wallpaper_path "$video"; then
-    # fallback: allow is_video check failure to still attempt? reject
     return 1
   fi
   # Play a lightweight cached proxy for heavy sources; falls back to original.
@@ -176,8 +175,8 @@ play_video() {
   if ! [[ $transition_ms =~ ^[0-9]+$ ]]; then transition_ms=0; fi
   if (( transition_ms > 4000 )); then transition_ms=4000; fi
   if (( transition_ms < 0 )); then transition_ms=0; fi
-  local i used_fallback=0
-  for i in {1..10}; do
+  local used_fallback=0
+  for _ in {1..10}; do
     if omarchy-shell -q "$plugin_id" play "$video" "$transition_ms" >/dev/null 2>&1; then
       return 0
     fi
@@ -197,7 +196,7 @@ play_video() {
   fi
   omarchy-shell shell rescanPlugins >/dev/null 2>&1 &
   sleep 0.9
-  for i in {1..20}; do
+  for _ in {1..20}; do
     if omarchy-shell -q "$plugin_id" play "$video" "$transition_ms" >/dev/null 2>&1; then
       return 0
     fi
@@ -704,13 +703,7 @@ else
         rows_tmp=$(mktemp -p "$state_dir" .rows.XXXXXX) || true
         sig_tmp=$(mktemp -p "$state_dir" .sig.XXXXXX) || true
         if [[ -n $rows_tmp && -n $sig_tmp ]]; then
-          # validate rows_file does not contain bad chars before cache
-          if ! grep -q $'\t' "$rows_file" 2>/dev/null; then
-            # still cache even if no tab? but we always produce tab
-            cp "$rows_file" "$rows_tmp" 2>/dev/null || true
-          else
-            cp "$rows_file" "$rows_tmp" 2>/dev/null || true
-          fi
+          cp "$rows_file" "$rows_tmp" 2>/dev/null || true
           # size bound
           rsz=$(stat -Lc '%s' "$rows_tmp" 2>/dev/null || echo 0)
           if (( rsz <= MAX_ROW_BYTES )); then
@@ -811,7 +804,6 @@ if is_video "$wallpaper"; then
   if ! flock -n 9 2>/dev/null; then
     flock 9
   fi
-  # timeout for lock hold (flock will release on close)
   remember_static_background
   atomic_write "$video_state" "$wallpaper" || { rm -f "$video_state"; printf '%s\n' "$wallpaper" >"$video_state"; }
   atomic_write "$poster_state" "$poster" || printf '%s\n' "$poster" >"$poster_state"
@@ -822,7 +814,6 @@ if is_video "$wallpaper"; then
     exit 1
   fi
 else
-  # static wallpaper path must be regular file and not symlink to sensitive location outside backgrounds? allow but check exists
   if [[ -L "$wallpaper" ]]; then
     resolved=$(readlink -f "$wallpaper" 2>/dev/null) || exit 1
     [[ -f $resolved ]] || exit 1

@@ -42,17 +42,13 @@ Item {
     var s = String(p)
     if (s.length === 0 || s.length > maxVideoPathLen) return false
     if (s.indexOf("\n") !== -1 || s.indexOf("\t") !== -1 || s.indexOf("\0") !== -1) return false
-    // must be absolute
     if (s.charAt(0) !== "/") return false
-    // reject path traversal attempts with .. (after decode, fileUrl encodes but we check raw)
     if (s.indexOf("..") !== -1) return false
-    // allow only under known wallpaper roots (user config, state symlink, system themes)
     if (!(s.indexOf(allowedConfigPrefix) === 0 || s.indexOf(allowedStatePrefix) === 0
           || s.indexOf(allowedSystemPrefix) === 0 || s.indexOf(allowedLocalSharePrefix) === 0
           || s.indexOf(allowedCachePrefix) === 0)) {
       return false
     }
-    // extension allowlist
     var lower = s.toLowerCase()
     if (!(lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".webm") || lower.endsWith(".mov") || lower.endsWith(".m4v")))
       return false
@@ -284,20 +280,16 @@ Item {
 
       MediaPlayer {
         id: player
-        videoOutput: videoOutput
+        videoOutput: videoSurface
         loops: MediaPlayer.Infinite
         onErrorOccurred: function(error, errorString) {
           console.warn("live-wallpaper: MediaPlayer error", error, errorString, "source", player.source)
-          // fail closed: clear source to avoid retry loop, keep static fallback
-          if (panel.playerGeneration === root.playGeneration) {
-            panel.frameDecoded = false
-            // do not auto-retry invalid media
-          }
+          if (panel.playerGeneration === root.playGeneration) panel.frameDecoded = false
         }
       }
 
       VideoOutput {
-        id: videoOutput
+        id: videoSurface
         anchors.fill: parent
         fillMode: VideoOutput.PreserveAspectCrop
         visible: root.videoPath !== "" && panel.frameDecoded && root.revealVideo
@@ -315,7 +307,7 @@ Item {
       }
 
       Connections {
-        target: videoOutput.videoSink
+        target: videoSurface.videoSink
         function onVideoFrameChanged() {
           if (root.videoPath !== "" && !panel.frameDecoded
               && panel.acceptedGeneration === root.playGeneration
