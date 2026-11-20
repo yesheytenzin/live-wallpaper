@@ -114,10 +114,9 @@ Item {
     readyScreens = next
   }
 
-  // Watchdogs: abort hung processes after 15s
   Timer {
     id: pickerWatchdog
-    interval: 15000
+    interval: 330000
     repeat: false
     onTriggered: if (pickerProc.running) pickerProc.running = false
   }
@@ -154,7 +153,7 @@ Item {
 
   Process {
     id: pickerProc
-    command: ["timeout", "30", root.script]
+    command: [root.script]
     onRunningChanged: if (running) pickerWatchdog.restart(); else pickerWatchdog.stop()
   }
 
