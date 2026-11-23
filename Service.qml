@@ -188,6 +188,28 @@ Item {
     onRunningChanged: if (running) themeSwitchWatchdog.restart(); else themeSwitchWatchdog.stop()
   }
 
+  Process {
+    id: sleepWatchProc
+    command: ["gdbus", "monitor", "--system", "--dest", "org.freedesktop.login1",
+              "--object-path", "/org/freedesktop/login1"]
+    onRunningChanged: if (!running) sleepWatchRestart.restart()
+    stdout: SplitParser {
+      onRead: function(line) {
+        var text = String(line)
+        if (text.indexOf("PrepareForSleep") !== -1 && text.indexOf("(false") !== -1
+            && root.videoPath !== "")
+          root.play(root.videoPath, 0)
+      }
+    }
+  }
+
+  Timer {
+    id: sleepWatchRestart
+    interval: 5000
+    repeat: false
+    onTriggered: sleepWatchProc.running = true
+  }
+
   Timer {
     id: revealTimer
     repeat: false
@@ -230,6 +252,7 @@ Item {
     wireMenuProc.running = true
     resumeProc.running = true
     preparePickerProc.running = true
+    sleepWatchProc.running = true
   }
 
   // Safe cleanup: verify helper is regular file not symlink before exec, via bash guard
