@@ -27,6 +27,7 @@ readonly PICKER_Q=70
 readonly PROXY_MAX_WIDTH=1920
 readonly PROXY_MAX_FPS=30
 readonly PROXY_MIN_BYTES=52428800
+readonly MIN_FREE_BYTES=67108864
 export PICKER_GEO PICKER_Q
 prepare_picker=0
 
@@ -507,20 +508,62 @@ needs_proxy() {
   (( num > PROXY_MAX_FPS * den ))
 }
 
+# Run ffmpeg with a hard cap on bytes written so a conversion cannot fill
+# the cache filesystem before the post-conversion size check runs.
+# RLIMIT_FSIZE bounds the output even if polling is delayed; the watchdog
+# aborts early on oversize output, symlink swaps, or low filesystem space.
+run_ffmpeg_capped() {
+  local tmp="$1"
+  shift
+  # NOTE: bash `ulimit -f` takes 1024-byte blocks on Linux (verified:
+  # `ulimit -f 10` caps files at 10240 bytes), so divide by 1024.
+  local limit_blocks=$(((MAX_VIDEO_BYTES + 1023) / 1024))
+  (
+    ulimit -f "$limit_blocks" 2>/dev/null || exit 1
+    exec timeout -k 5 300 nice -n 10 ffmpeg -nostdin -hide_banner -loglevel error "$@" -y "$tmp" 2>/dev/null
+  ) &
+  local ffpid=$!
+  local exceeded=0 sz free
+  while kill -0 "$ffpid" 2>/dev/null; do
+    sleep 0.5
+    if [[ -L $tmp ]]; then exceeded=1; break; fi
+    sz=$(stat -Lc '%s' "$tmp" 2>/dev/null || echo 0)
+    if [[ ! $sz =~ ^[0-9]+$ ]]; then sz=0; fi
+    if (( sz > MAX_VIDEO_BYTES )); then exceeded=1; break; fi
+    free=$(df -B1 --output=avail "$cache_dir" 2>/dev/null | tail -n 1 | tr -d '[:space:]')
+    if [[ $free =~ ^[0-9]+$ ]] && (( free < MIN_FREE_BYTES )); then exceeded=1; break; fi
+  done
+  if (( exceeded )); then
+    kill "$ffpid" 2>/dev/null || true
+    sleep 0.2
+    kill -KILL "$ffpid" 2>/dev/null || true
+    wait "$ffpid" 2>/dev/null || true
+    return 1
+  fi
+  wait "$ffpid"
+}
+
 build_proxy() {
-  local src="$1" proxy tmp outsize
+  local src="$1" proxy tmp outsize avail
   proxy=$(proxy_file_for "$src") || return 1
   if [[ -L $proxy ]]; then rm -f "$proxy"; fi
   [[ -f $proxy ]] && return 0
   ensure_secure_dir "$cache_dir" || return 1
+  # Free space before conversion: the post-conversion eviction comes too
+  # late to stop ffmpeg from filling the filesystem mid-encode.
+  evict_cache || true
+  avail=$(df -B1 --output=avail "$cache_dir" 2>/dev/null | tail -n 1 | tr -d '[:space:]')
+  if [[ ! $avail =~ ^[0-9]+$ ]] || (( avail < MAX_VIDEO_BYTES + MIN_FREE_BYTES )); then
+    return 1
+  fi
   tmp=$(mktemp -p "$cache_dir" ".proxy-XXXXXX.mp4") || return 1
   chmod 0600 "$tmp" 2>/dev/null || true
-  if ! timeout 300 nice -n 10 ffmpeg -nostdin -hide_banner -loglevel error -i "$src" -an \
+  if ! run_ffmpeg_capped "$tmp" -i "$src" -an \
     -vf "scale=${PROXY_MAX_WIDTH}:-2:force_original_aspect_ratio=decrease" \
-    -c:v libx264 -preset veryfast -crf 23 -movflags +faststart -y "$tmp" 2>/dev/null \
-    && ! timeout 300 nice -n 10 ffmpeg -nostdin -hide_banner -loglevel error -i "$src" -an \
+    -c:v libx264 -preset veryfast -crf 23 -movflags +faststart \
+    && ! run_ffmpeg_capped "$tmp" -i "$src" -an \
     -vf "scale=${PROXY_MAX_WIDTH}:-2:force_original_aspect_ratio=decrease" \
-    -c:v mpeg4 -q:v 3 -y "$tmp" 2>/dev/null; then
+    -c:v mpeg4 -q:v 3; then
     rm -f "$tmp"
     return 1
   fi
