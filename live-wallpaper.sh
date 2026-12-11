@@ -512,6 +512,10 @@ needs_proxy() {
 # the cache filesystem before the post-conversion size check runs.
 # RLIMIT_FSIZE bounds the output even if polling is delayed; the watchdog
 # aborts early on oversize output, symlink swaps, or low filesystem space.
+# The supervisor and its ffmpeg child run in their own process group
+# (ffpid doubles as PGID) so an abort terminates the whole group: killing
+# the timeout supervisor alone could strand a still-running ffmpeg child
+# and defeat the supervisor's own -k escalation.
 run_ffmpeg_capped() {
   local tmp="$1"
   shift
@@ -520,10 +524,10 @@ run_ffmpeg_capped() {
   local limit_blocks=$(((MAX_VIDEO_BYTES + 1023) / 1024))
   (
     ulimit -f "$limit_blocks" 2>/dev/null || exit 1
-    exec timeout -k 5 300 nice -n 10 ffmpeg -nostdin -hide_banner -loglevel error "$@" -y "$tmp" 2>/dev/null
+    exec setsid timeout -k 5 300 nice -n 10 ffmpeg -nostdin -hide_banner -loglevel error "$@" -y "$tmp" 2>/dev/null
   ) &
   local ffpid=$!
-  local exceeded=0 sz free
+  local exceeded=0 sz free waited
   while kill -0 "$ffpid" 2>/dev/null; do
     sleep 0.5
     if [[ -L $tmp ]]; then exceeded=1; break; fi
@@ -534,9 +538,24 @@ run_ffmpeg_capped() {
     if [[ $free =~ ^[0-9]+$ ]] && (( free < MIN_FREE_BYTES )); then exceeded=1; break; fi
   done
   if (( exceeded )); then
-    kill "$ffpid" 2>/dev/null || true
-    sleep 0.2
-    kill -KILL "$ffpid" 2>/dev/null || true
+    # TERM the whole group so neither the supervisor nor the ffmpeg child
+    # can outlive the abort. Keep the supervisor alive until every group
+    # member has exited (its -k escalation remains armed meanwhile), and
+    # escalate group-wide to KILL only as a last resort.
+    kill -TERM -- "-$ffpid" 2>/dev/null || true
+    waited=0
+    while kill -0 -- "-$ffpid" 2>/dev/null && (( waited < 24 )); do
+      sleep 0.25
+      (( waited++ ))
+    done
+    if kill -0 -- "-$ffpid" 2>/dev/null; then
+      kill -KILL -- "-$ffpid" 2>/dev/null || true
+      waited=0
+      while kill -0 -- "-$ffpid" 2>/dev/null && (( waited < 8 )); do
+        sleep 0.25
+        (( waited++ ))
+      done
+    fi
     wait "$ffpid" 2>/dev/null || true
     return 1
   fi
